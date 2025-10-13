@@ -1,92 +1,105 @@
-use color_eyre::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::{
-    DefaultTerminal, Frame,
-    style::Stylize,
-    text::Line,
-    widgets::{Block, Paragraph},
+mod types;
+mod map;
+mod robot;
+mod communication;
+mod ui;
+
+use tokio::time::{Duration, interval};
+use crossterm::{
+    event::{self, Event},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use ratatui::{
+    backend::CrosstermBackend,
+    Terminal,
+};
+use std::io;
+use color_eyre::Result;
 
-fn main() -> color_eyre::Result<()> {
+use types::{Robot, RobotType};
+use map::Map;
+use communication::CommunicationHub;
+use ui::UI;
+
+#[tokio::main]
+async fn main() -> Result<()> {
     color_eyre::install()?;
-    let terminal = ratatui::init();
-    let result = App::new().run(terminal);
-    ratatui::restore();
-    result
-}
+    
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
 
-/// The main application which holds the state and logic of the application.
-#[derive(Debug, Default)]
-pub struct App {
-    /// Is the application running?
-    running: bool,
-}
-
-impl App {
-    /// Construct a new instance of [`App`].
-    pub fn new() -> Self {
-        Self::default()
+    let mut map = Map::new(60, 30);
+    let (communication_hub, mut message_receiver) = CommunicationHub::new();
+    
+    let mut robots = Vec::new();
+    
+    for _ in 0..3 {
+        robots.push(Robot::new(RobotType::Scout, map.base_position));
+    }
+    
+    for _ in 0..5 {
+        robots.push(Robot::new(RobotType::Collector, map.base_position));
     }
 
-    /// Run the application's main loop.
-    pub fn run(mut self, mut terminal: DefaultTerminal) -> Result<()> {
-        self.running = true;
-        while self.running {
-            terminal.draw(|frame| self.render(frame))?;
-            self.handle_crossterm_events()?;
-        }
-        Ok(())
-    }
+    let stats = communication_hub.get_base_stats();
+    terminal.draw(|frame| {
+        UI::render(frame, &map, &robots, &stats);
+    }).unwrap();
 
-    /// Renders the user interface.
-    ///
-    /// This is where you add new widgets. See the following resources for more information:
-    ///
-    /// - <https://docs.rs/ratatui/latest/ratatui/widgets/index.html>
-    /// - <https://github.com/ratatui/ratatui/tree/main/ratatui-widgets/examples>
-    fn render(&mut self, frame: &mut Frame) {
-        let title = Line::from("Ratatui Simple Template")
-            .bold()
-            .blue()
-            .centered();
-        let text = "Hello, Ratatui!\n\n\
-            Created using https://github.com/ratatui/templates\n\
-            Press `Esc`, `Ctrl-C` or `q` to stop running.";
-        frame.render_widget(
-            Paragraph::new(text)
-                .block(Block::bordered().title(title))
-                .centered(),
-            frame.area(),
-        )
-    }
+    let mut update_interval = interval(Duration::from_millis(200));
+    let mut render_interval = interval(Duration::from_millis(100));
 
-    /// Reads the crossterm events and updates the state of [`App`].
-    ///
-    /// If your application needs to perform work in between handling events, you can use the
-    /// [`event::poll`] function to check if there are any events available with a timeout.
-    fn handle_crossterm_events(&mut self) -> Result<()> {
-        match event::read()? {
-            // it's important to check KeyEventKind::Press to avoid handling key release events
-            Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key_event(key),
-            Event::Mouse(_) => {}
-            Event::Resize(_, _) => {}
-            _ => {}
-        }
-        Ok(())
-    }
+    loop {
+        tokio::select! {
+            _ = async {
+                loop {
+                    if event::poll(Duration::from_millis(10)).unwrap_or(false) {
+                        if let Ok(Event::Key(_)) = event::read() {
+                            return;
+                        }
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            } => {
+                break;
+            }
 
-    /// Handles the key events and updates the state of [`App`].
-    fn on_key_event(&mut self, key: KeyEvent) {
-        match (key.modifiers, key.code) {
-            (_, KeyCode::Esc | KeyCode::Char('q'))
-            | (KeyModifiers::CONTROL, KeyCode::Char('c') | KeyCode::Char('C')) => self.quit(),
-            // Add other key handlers here.
-            _ => {}
+            message = message_receiver.recv() => {
+                if let Some(msg) = message {
+                    communication_hub.process_message(&msg);
+                }
+            }
+
+            _ = update_interval.tick() => {
+                let scout_count = robots.iter().filter(|r| matches!(r.robot_type, RobotType::Scout)).count() as u32;
+                let collector_count = robots.iter().filter(|r| matches!(r.robot_type, RobotType::Collector)).count() as u32;
+                communication_hub.update_robot_count(scout_count, collector_count);
+
+                for robot in &mut robots {
+                    robot.update(&mut map, &communication_hub).await;
+                }
+            }
+
+            _ = render_interval.tick() => {
+                let stats = communication_hub.get_base_stats();
+                terminal.draw(|frame| {
+                    UI::render(frame, &map, &robots, &stats);
+                }).unwrap();
+            }
         }
     }
 
-    /// Set running to false to quit the application.
-    fn quit(&mut self) {
-        self.running = false;
-    }
+    disable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen
+    )?;
+    terminal.show_cursor()?;
+
+    Ok(())
 }
